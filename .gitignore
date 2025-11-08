@@ -1,1 +1,12 @@
+.next/
+node_modules/
+.env
+.env.local
+.env.production
+.env.development
+*.log
+dist/
+out/
+.DS_Store
+Thumbs.db
 node_modules

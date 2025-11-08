@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo } from 'react'
+import { useCallback, useEffect, useRef, useState, useMemo } from 'react'
 import { LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ResponsiveContainer } from 'recharts'
 
 type Task = { id: string; title: string; done: boolean; assignee?: string; updatedAt: string }
@@ -12,6 +12,32 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
   const wsRef = useRef<WebSocket | null>(null)
   const [logs, setLogs] = useState<string[]>([])
   const [suggestion, setSuggestion] = useState<string | null>(null)
+  const cardClass =
+    'rounded-3xl border border-white/10 bg-slate-900/60 backdrop-blur-lg shadow-[0_18px_45px_rgba(15,23,42,0.55)]'
+
+  const addLog = useCallback((msg: string) => {
+    setLogs(l => [new Date().toISOString() + ' - ' + msg, ...l].slice(0, 200))
+  }, [])
+
+  const handleWsMessage = useCallback((obj: any) => {
+    if (obj.method === 'notification' && obj.params) {
+      const { channel, payload } = obj.params
+      const evt: NotificationEvent = { channel, payload, receivedAt: Date.now() }
+      setEvents(e => [evt, ...e].slice(0, 500))
+      addLog(`notification ${channel} ${JSON.stringify(payload).slice(0,120)}`)
+      if (payload && payload.task) {
+        setTasks(prev => {
+          const idx = prev.findIndex(t => t.id === payload.task.id)
+          if (idx === -1) return [payload.task, ...prev]
+          const copy = [...prev]; copy[idx] = payload.task; return copy
+        })
+      }
+    }
+
+    if (obj.id && obj.result) {
+      addLog('rpc result id=' + obj.id)
+    }
+  }, [addLog])
 
   useEffect(() => {
     if (initialTasks && initialTasks.length === 0) {
@@ -51,31 +77,7 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
     return () => {
       try { ws?.close() } catch {}
     }
-  }, [wsUrl, apiUrl])
-
-  function addLog(msg: string) {
-    setLogs(l => [new Date().toISOString() + ' - ' + msg, ...l].slice(0, 200))
-  }
-
-  function handleWsMessage(obj: any) {
-    if (obj.method === 'notification' && obj.params) {
-      const { channel, payload } = obj.params
-      const evt: NotificationEvent = { channel, payload, receivedAt: Date.now() }
-      setEvents(e => [evt, ...e].slice(0, 500))
-      addLog(`notification ${channel} ${JSON.stringify(payload).slice(0,120)}`)
-      if (payload && payload.task) {
-        setTasks(prev => {
-          const idx = prev.findIndex(t => t.id === payload.task.id)
-          if (idx === -1) return [payload.task, ...prev]
-          const copy = [...prev]; copy[idx] = payload.task; return copy
-        })
-      }
-    }
-
-    if (obj.id && obj.result) {
-      addLog('rpc result id=' + obj.id)
-    }
-  }
+  }, [wsUrl, apiUrl, handleWsMessage, addLog])
 
   async function subscribe() {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) { addLog('ws not open'); return }
@@ -128,92 +130,214 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
   }, [tasks, events])
 
   return (
-    <div className="grid grid-cols-12 gap-6">
-      <div className="col-span-8 bg-white p-4 rounded shadow">
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-lg font-medium">Tasks (live)</h2>
-          <div className="flex items-center gap-2">
-            <button className={`px-3 py-1 rounded ${connected? 'bg-green-100':'bg-gray-100'}`} onClick={subscribe}>{connected? 'Connected':'Connect & Subscribe'}</button>
-            <button className="px-3 py-1 bg-blue-600 text-white rounded" onClick={() => callSuggest('Fix login bug')}>Suggest Assignee</button>
-          </div>
-        </div>
-
-        <div className="space-y-2 max-h-[60vh] overflow-auto">
-          {tasks.map(t => (
-            <div key={t.id} className="p-3 border rounded flex justify-between items-center">
-              <div>
-                <div className="font-semibold">{t.title}</div>
-                <div className="text-sm text-gray-500">{t.assignee || 'unassigned'} • {new Date(t.updatedAt).toLocaleString()}</div>
-              </div>
-              <div className="text-sm">{t.done? '✅':'⏳'}</div>
+    <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+      <section className={`${cardClass} xl:col-span-8 p-6 lg:p-8`}>
+        <div className="flex flex-col gap-6">
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <div>
+              <h2 className="text-xl font-semibold text-slate-50">Live tasks</h2>
+              <p className="text-sm text-slate-400">Track assignments streaming in from the MCP pipeline.</p>
             </div>
-          ))}
-          {tasks.length===0 && <div className="text-gray-500">No tasks yet.</div>}
-        </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <span
+                className={`inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-semibold tracking-wide ${
+                  connected
+                    ? 'border border-emerald-400/30 bg-emerald-500/10 text-emerald-300'
+                    : 'border border-white/10 bg-slate-800/70 text-slate-300'
+                }`}
+              >
+                <span className={`h-2 w-2 rounded-full ${connected ? 'animate-pulse bg-emerald-400' : 'bg-slate-500'}`} />
+                {connected ? 'Connected' : 'Listening idle'}
+              </span>
+              <button
+                className="inline-flex items-center gap-2 rounded-full border border-emerald-400/40 bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-900 transition hover:bg-emerald-400 focus:outline-none focus:ring-2 focus:ring-emerald-300 focus:ring-offset-2 focus:ring-offset-slate-900"
+                onClick={subscribe}
+              >
+                {connected ? 'Resubscribe' : 'Connect & Subscribe'}
+              </button>
+              <button
+                className="inline-flex items-center gap-2 rounded-full border border-sky-400/40 bg-sky-500/20 px-4 py-2 text-sm font-semibold text-sky-200 transition hover:bg-sky-500/30 focus:outline-none focus:ring-2 focus:ring-sky-400 focus:ring-offset-2 focus:ring-offset-slate-900"
+                onClick={() => callSuggest('Fix login bug')}
+              >
+                Suggest Assignee
+              </button>
+            </div>
+          </div>
 
-        <div className="mt-4">
+          <div className="max-h-[60vh] space-y-3 overflow-auto pr-1">
+            {tasks.map((t) => (
+              <div
+                key={t.id}
+                className="rounded-2xl border border-white/10 bg-slate-900/75 p-4 shadow-inner shadow-black/40 transition hover:-translate-y-0.5 hover:border-emerald-400/30 hover:bg-slate-900/65"
+              >
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <p className="text-base font-semibold text-slate-50">{t.title}</p>
+                    <p className="text-xs uppercase tracking-wider text-slate-400">{t.assignee || 'Unassigned'}</p>
+                    <p className="mt-1 text-xs text-slate-500">Updated {new Date(t.updatedAt).toLocaleString()}</p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                        t.done
+                          ? 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
+                          : 'border border-amber-400/30 bg-amber-500/15 text-amber-200'
+                      }`}
+                    >
+                      {t.done ? 'Completed' : 'In progress'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ))}
+            {tasks.length === 0 && (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/10 bg-slate-900/70 p-10 text-center text-slate-400">
+                <span className="text-3xl">🌌</span>
+                <p className="text-sm">No tasks yet. Create one to watch the realtime stream light up.</p>
+              </div>
+            )}
+          </div>
+
           <CreateTaskForm onCreate={createTask} suggestion={suggestion} />
         </div>
-      </div>
+      </section>
 
-      <div className="col-span-4 space-y-6">
-        <div className="bg-white p-4 rounded shadow">
-          <h3 className="font-medium mb-2">Analytics</h3>
-          <div className="text-sm text-gray-600">Total tasks: <span className="font-semibold">{analytics.total}</span></div>
-          <div className="text-sm text-gray-600">Created events: <span className="font-semibold">{analytics.created}</span></div>
-          <div className="text-sm text-gray-600">Updated events: <span className="font-semibold">{analytics.updated}</span></div>
+      <aside className="space-y-6 xl:col-span-4">
+        <section className={`${cardClass} p-6`}>
+          <h3 className="text-lg font-semibold text-slate-50">Analytics</h3>
+          <p className="mt-1 text-sm text-slate-400">Realtime activity over the last 10 minutes.</p>
+          <div className="mt-5 grid grid-cols-3 gap-4 text-center sm:text-left">
+            <div>
+              <p className="text-xs uppercase tracking-wider text-slate-400">Total tasks</p>
+              <p className="mt-1 text-2xl font-semibold text-slate-50">{analytics.total}</p>
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wider text-slate-400">Created</p>
+              <p className="mt-1 text-2xl font-semibold text-emerald-300">{analytics.created}</p>
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wider text-slate-400">Updated</p>
+              <p className="mt-1 text-2xl font-semibold text-sky-300">{analytics.updated}</p>
+            </div>
+          </div>
 
-          <div className="mt-4 h-40">
-            <ResponsiveContainer width="100%" height={160}>
+          <div className="mt-6 h-48 rounded-2xl border border-white/10 bg-slate-950/60 p-4">
+            <ResponsiveContainer width="100%" height="100%">
               <LineChart data={analytics.buckets}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="t" />
-                <YAxis allowDecimals={false} />
-                <Tooltip />
-                <Line type="monotone" dataKey="v" stroke="#8884d8" strokeWidth={2} dot={false} />
+                <CartesianGrid stroke="rgba(148,163,184,0.2)" strokeDasharray="4 6" />
+                <XAxis dataKey="t" stroke="#94a3b8" tick={{ fontSize: 10 }} />
+                <YAxis allowDecimals={false} stroke="#94a3b8" tick={{ fontSize: 10 }} />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#0f172a',
+                    borderRadius: '0.75rem',
+                    border: '1px solid rgba(148,163,184,0.35)',
+                    color: '#e2e8f0',
+                  }}
+                />
+                <Line type="monotone" dataKey="v" stroke="#38bdf8" strokeWidth={2.4} dot={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </section>
 
-        <div className="bg-white p-4 rounded shadow max-h-[60vh] overflow-auto">
-          <h3 className="font-medium mb-2">Event timeline</h3>
-          <ul className="space-y-2">
+        <section className={`${cardClass} p-6`}>
+          <h3 className="text-lg font-semibold text-slate-50">Event timeline</h3>
+          <p className="mt-1 text-sm text-slate-400">Incoming websocket notifications in chronological order.</p>
+          <ul className="mt-4 flex max-h-72 flex-col gap-3 overflow-y-auto pr-2">
             {events.map((e, i) => (
-              <li key={i} className="text-sm text-gray-700">
-                <div className="text-xs text-gray-400">{new Date(e.receivedAt).toLocaleTimeString()}</div>
-                <div>{e.channel} • {e.payload?.type} • {e.payload?.task?.title ?? JSON.stringify(e.payload).slice(0,60)}</div>
+              <li key={i} className="rounded-2xl border border-white/10 bg-slate-950/60 p-4">
+                <div className="flex items-center justify-between text-xs uppercase tracking-wider text-slate-500">
+                  <span>{new Date(e.receivedAt).toLocaleTimeString()}</span>
+                  <span>{e.channel}</span>
+                </div>
+                <div className="mt-2 text-sm text-slate-200">
+                  {e.payload?.type} • {e.payload?.task?.title ?? JSON.stringify(e.payload).slice(0, 60)}
+                </div>
               </li>
             ))}
-            {events.length===0 && <div className="text-gray-400">No events yet</div>}
+            {events.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-white/10 bg-slate-900/70 p-6 text-center text-slate-400">
+                No events yet.
+              </div>
+            )}
           </ul>
-        </div>
+        </section>
 
-        <div className="bg-white p-4 rounded shadow">
-          <h3 className="font-medium mb-2">Logs</h3>
-          <div className="text-xs text-gray-600 max-h-40 overflow-auto">
-            {logs.map((l, i) => <div key={i} className="mb-1">{l}</div>)}
-            {logs.length===0 && <div className="text-gray-400">No logs yet</div>}
+        <section className={`${cardClass} p-6`}>
+          <h3 className="text-lg font-semibold text-slate-50">Logs</h3>
+          <p className="mt-1 text-sm text-slate-400">Transport and RPC traces, newest first.</p>
+          <div className="mt-4 max-h-48 overflow-auto rounded-2xl border border-white/5 bg-slate-950/60 p-4 text-xs text-slate-300">
+            {logs.map((l, i) => (
+              <div key={i} className="border-b border-white/5 pb-2 last:border-0 last:pb-0">
+                {l}
+              </div>
+            ))}
+            {logs.length === 0 && <div className="text-slate-500">No logs yet.</div>}
           </div>
-        </div>
-      </div>
+        </section>
+      </aside>
     </div>
   )
 }
 
 function CreateTaskForm({ onCreate, suggestion }: { onCreate: (t: string, a?: string) => void; suggestion?: string | null }) {
-  const [title, setTitle] = React.useState('')
-  const [assignee, setAssignee] = React.useState('')
+  const [title, setTitle] = useState('')
+  const [assignee, setAssignee] = useState('')
   useEffect(() => { if (suggestion) setAssignee(suggestion) }, [suggestion])
   return (
-    <div className="border-t pt-3">
-      <div className="flex gap-2 mb-2">
-        <input value={title} onChange={e=>setTitle(e.target.value)} className="flex-1 border p-2 rounded" placeholder="Task title" />
-        <input value={assignee} onChange={e=>setAssignee(e.target.value)} className="w-40 border p-2 rounded" placeholder="Assignee" />
-      </div>
-      <div className="flex gap-2">
-        <button className="px-3 py-1 bg-green-600 text-white rounded" onClick={()=>{ if(title) { onCreate(title, assignee||undefined); setTitle('') } }}>Create</button>
-        <button className="px-3 py-1 bg-gray-200 rounded" onClick={()=>{ setTitle(''); setAssignee('') }}>Reset</button>
+    <div className="rounded-2xl border border-white/10 bg-slate-950/60 p-5 shadow-inner shadow-black/40">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-end">
+        <div className="flex-1">
+          <label className="text-xs uppercase tracking-widest text-slate-400">Task title</label>
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="mt-1 w-full rounded-xl border border-white/10 bg-slate-900/60 px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none focus:ring-2 focus:ring-emerald-400/40"
+            placeholder="e.g. Ship websocket monitoring"
+          />
+        </div>
+        <div className="w-full lg:w-56">
+          <label className="text-xs uppercase tracking-widest text-slate-400">Assignee</label>
+          <input
+            value={assignee}
+            onChange={(e) => setAssignee(e.target.value)}
+            className="mt-1 w-full rounded-xl border border-white/10 bg-slate-900/60 px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-400/40"
+            placeholder="Who's on it?"
+          />
+          {suggestion && (
+            <p className="mt-1 text-xs text-emerald-300">Suggested by MCP: <span className="font-semibold">{suggestion}</span></p>
+          )}
+        </div>
+        <div className="flex w-full gap-3 lg:w-auto">
+          <button
+            className={`w-full rounded-xl px-5 py-3 text-sm font-semibold transition focus:outline-none focus:ring-2 focus:ring-emerald-300 focus:ring-offset-2 focus:ring-offset-slate-900 lg:w-auto ${
+              title.trim()
+                ? 'border border-emerald-400/40 bg-emerald-500 text-slate-900 hover:bg-emerald-400'
+                : 'cursor-not-allowed border border-white/10 bg-slate-800/60 text-slate-500'
+            }`}
+            disabled={!title.trim()}
+            onClick={() => {
+              const trimmedTitle = title.trim()
+              if (trimmedTitle) {
+                onCreate(trimmedTitle, assignee.trim() || undefined)
+                setTitle('')
+                setAssignee('')
+              }
+            }}
+          >
+            Create task
+          </button>
+          <button
+            className="w-full rounded-xl border border-white/10 bg-transparent px-5 py-3 text-sm font-semibold text-slate-300 transition hover:bg-slate-800/60 focus:outline-none focus:ring-2 focus:ring-slate-400 focus:ring-offset-2 focus:ring-offset-slate-900 lg:w-auto"
+            onClick={() => {
+              setTitle('')
+              setAssignee('')
+            }}
+          >
+            Reset
+          </button>
+        </div>
       </div>
     </div>
   )
