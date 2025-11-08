@@ -1,11 +1,7 @@
-import useSWR from 'swr'
 import { TaskDashboard } from '../components/TaskDashboard'
-
-const fetcher = (url: string) => fetch(url).then(r => r.json())
 
 export default function Home() {
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000'
-  const { data: tasks } = useSWR(`${apiUrl}/tasks`, fetcher, { refreshInterval: 5000 })
 
   return (
     <main className="min-h-screen px-6 py-10 text-slate-100 sm:px-10">
@@ -21,7 +17,7 @@ export default function Home() {
           </p>
         </header>
 
-        <TaskDashboard initialTasks={tasks || []} apiUrl={apiUrl} />
+        <TaskDashboard apiUrl={apiUrl} />
       </div>
     </main>
   )

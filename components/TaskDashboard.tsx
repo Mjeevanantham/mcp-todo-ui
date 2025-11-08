@@ -3,15 +3,20 @@ import { LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ResponsiveContai
 
 type Task = { id: string; title: string; done: boolean; assignee?: string; updatedAt: string }
 type NotificationEvent = { channel: string; payload: any; receivedAt: number }
+type ToastVariant = 'info' | 'success' | 'error'
+type Toast = { id: number; message: string; variant: ToastVariant }
 
-export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; apiUrl: string }) {
+export function TaskDashboard({ apiUrl }: { apiUrl: string }) {
   const wsUrl = process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:3000/mcp/ws'
-  const [tasks, setTasks] = useState<Task[]>(initialTasks || [])
+  const [tasks, setTasks] = useState<Task[]>([])
   const [connected, setConnected] = useState(false)
   const [events, setEvents] = useState<NotificationEvent[]>([])
   const wsRef = useRef<WebSocket | null>(null)
   const [logs, setLogs] = useState<string[]>([])
   const [suggestion, setSuggestion] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [toasts, setToasts] = useState<Toast[]>([])
+  const listTasksRequestIdRef = useRef<number | null>(null)
   const cardClass =
     'rounded-3xl border border-white/10 bg-slate-900/60 backdrop-blur-lg shadow-[0_18px_45px_rgba(15,23,42,0.55)]'
 
@@ -19,7 +24,23 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
     setLogs(l => [new Date().toISOString() + ' - ' + msg, ...l].slice(0, 200))
   }, [])
 
+  const pushToast = useCallback((message: string, variant: ToastVariant = 'info') => {
+    const id = Date.now() + Math.random()
+    setToasts(t => [...t, { id, message, variant }])
+    setTimeout(() => {
+      setToasts(t => t.filter(toast => toast.id !== id))
+    }, 4000)
+  }, [])
+
   const handleWsMessage = useCallback((obj: any) => {
+    if (!obj) {
+      return
+    }
+
+    if (obj.result && obj.result.hello) {
+      addLog(`hello ${obj.result.hello}`)
+    }
+
     if (obj.method === 'notification' && obj.params) {
       const { channel, payload } = obj.params
       const evt: NotificationEvent = { channel, payload, receivedAt: Date.now() }
@@ -31,22 +52,72 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
           if (idx === -1) return [payload.task, ...prev]
           const copy = [...prev]; copy[idx] = payload.task; return copy
         })
+        if (payload.type === 'created') {
+          pushToast(`Task created: ${payload.task.title}`, 'success')
+        } else if (payload.type === 'updated') {
+          pushToast(`Task updated: ${payload.task.title}`, 'info')
+        }
       }
     }
 
     if (obj.id && obj.result) {
+      if (listTasksRequestIdRef.current === obj.id) {
+        const incoming = obj.result?.tasks ?? obj.result?.data ?? obj.result
+        if (Array.isArray(incoming)) {
+          setTasks(incoming)
+          addLog('loaded tasks via listTasks')
+          setLoading(false)
+        } else {
+          addLog('listTasks result unexpected shape')
+          setLoading(false)
+          pushToast('Unable to load tasks (unexpected response)', 'error')
+        }
+        listTasksRequestIdRef.current = null
+        return
+      }
       addLog('rpc result id=' + obj.id)
+    }
+    if (obj.id && obj.error) {
+      if (listTasksRequestIdRef.current === obj.id) {
+        setLoading(false)
+        listTasksRequestIdRef.current = null
+      }
+      pushToast(obj.error?.message ?? 'RPC error', 'error')
+      addLog('rpc error id=' + obj.id)
     }
   }, [addLog])
 
-  useEffect(() => {
-    if (initialTasks && initialTasks.length === 0) {
-      fetch(`${apiUrl}/tasks`).then(r => r.json()).then(setTasks).catch(()=>{})
+  const requestLatestTasks = useCallback(() => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) { addLog('ws not open'); return }
+    const id = Date.now()
+    listTasksRequestIdRef.current = id
+    setLoading(true)
+    const req = { jsonrpc: '2.0', id, method: 'callTool', params: { tool: 'listTasks', args: {} } }
+    wsRef.current.send(JSON.stringify(req))
+    addLog('sent listTasks')
+  }, [addLog, pushToast])
+
+  const subscribe = useCallback(() => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      addLog('ws not open')
+      pushToast('WebSocket not connected yet', 'error')
+      return
     }
-  }, [initialTasks, apiUrl])
+    const req = { jsonrpc: '2.0', id: Date.now(), method: 'subscribe', params: { channel: 'tasks' } }
+    wsRef.current.send(JSON.stringify(req))
+    addLog('sent subscribe')
+    requestLatestTasks()
+    pushToast('Subscribed to task stream', 'info')
+  }, [addLog, requestLatestTasks, pushToast])
 
   useEffect(() => {
-    const tokenPromise = fetch(`${apiUrl}/token`).then(r => r.json()).then(j => j.token).catch(()=>null)
+    const tokenPromise = fetch(`${apiUrl}/token`)
+      .then(r => r.json())
+      .then(j => j.token)
+      .catch(() => {
+        pushToast('Failed to fetch auth token', 'error')
+        return null
+      })
     let ws: WebSocket | null = null
 
     tokenPromise.then((token) => {
@@ -56,18 +127,30 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
         ws = new WebSocket(url.toString())
       } catch (e) {
         addLog('ws create error ' + String(e))
+        pushToast('Unable to open WebSocket connection', 'error')
         return
       }
       wsRef.current = ws
 
-      ws.addEventListener('open', () => { setConnected(true); addLog('ws open'); })
-      ws.addEventListener('close', () => { setConnected(false); addLog('ws close'); })
+      ws.addEventListener('open', () => {
+        setConnected(true)
+        addLog('ws open')
+        pushToast('Connected to MCP stream', 'success')
+        subscribe()
+      })
+      ws.addEventListener('close', () => {
+        setConnected(false)
+        addLog('ws close')
+        setLoading(false)
+        pushToast('WebSocket disconnected', 'error')
+      })
       ws.addEventListener('message', (ev) => {
         try {
           const obj = JSON.parse(ev.data.toString())
           handleWsMessage(obj)
         } catch (e) {
           addLog('ws parse error')
+          pushToast('Failed to parse WebSocket message', 'error')
         }
       })
 
@@ -77,14 +160,7 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
     return () => {
       try { ws?.close() } catch {}
     }
-  }, [wsUrl, apiUrl, handleWsMessage, addLog])
-
-  async function subscribe() {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) { addLog('ws not open'); return }
-    const req = { jsonrpc: '2.0', id: Date.now(), method: 'subscribe', params: { channel: 'tasks' } }
-    wsRef.current.send(JSON.stringify(req))
-    addLog('sent subscribe')
-  }
+  }, [wsUrl, apiUrl, handleWsMessage, addLog, subscribe, requestLatestTasks, pushToast])
 
   async function callSuggest(title: string) {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) { addLog('ws not open'); return }
@@ -99,9 +175,12 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
         if (o.id === id && o.result) {
           setSuggestion(o.result.suggested)
           addLog('suggestion: ' + o.result.suggested)
+          pushToast(`Try assigning to ${o.result.suggested}`, 'info')
           wsRef.current?.removeEventListener('message', onMsg as any)
         }
-      } catch {}
+      } catch {
+        pushToast('Failed to parse suggestion', 'error')
+      }
     }
     wsRef.current.addEventListener('message', onMsg as any)
   }
@@ -112,7 +191,11 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
       const t = await resp.json()
       addLog('created task ' + t.id)
       setTasks(prev => [t, ...prev])
-    } catch (e) { addLog('create task error') }
+      pushToast(`Created "${t.title}"`, 'success')
+    } catch (e) {
+      addLog('create task error')
+      pushToast('Failed to create task', 'error')
+    }
   }
 
   const analytics = useMemo(() => {
@@ -129,6 +212,22 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
     return { total, created, updated, buckets }
   }, [tasks, events])
 
+  const statusText = connected ? (loading ? 'Streaming...' : 'Connected') : loading ? 'Connecting...' : 'Listening idle'
+  const statusShell =
+    connected
+      ? 'border border-emerald-400/30 bg-emerald-500/10 text-emerald-300'
+      : loading
+        ? 'border border-amber-400/30 bg-amber-500/10 text-amber-200'
+        : 'border border-white/10 bg-slate-800/70 text-slate-300'
+  const statusDotClass = connected ? 'animate-pulse bg-emerald-400' : loading ? 'animate-pulse bg-amber-300' : 'bg-slate-500'
+  const subscribeLabel = connected ? (loading ? 'Refreshing...' : 'Refresh stream') : 'Connect & Subscribe'
+  const toastStyles: Record<ToastVariant, string> = {
+    info: 'border border-sky-400/30 bg-slate-900/85 text-sky-200',
+    success: 'border border-emerald-400/40 bg-emerald-500/15 text-emerald-200',
+    error: 'border border-rose-400/40 bg-rose-500/15 text-rose-100',
+  }
+  const showSkeleton = loading && tasks.length === 0
+
   return (
     <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
       <section className={`${cardClass} xl:col-span-8 p-6 lg:p-8`}>
@@ -140,20 +239,16 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <span
-                className={`inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-semibold tracking-wide ${
-                  connected
-                    ? 'border border-emerald-400/30 bg-emerald-500/10 text-emerald-300'
-                    : 'border border-white/10 bg-slate-800/70 text-slate-300'
-                }`}
+                className={`inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-semibold tracking-wide ${statusShell}`}
               >
-                <span className={`h-2 w-2 rounded-full ${connected ? 'animate-pulse bg-emerald-400' : 'bg-slate-500'}`} />
-                {connected ? 'Connected' : 'Listening idle'}
+                <span className={`h-2 w-2 rounded-full ${statusDotClass}`} />
+                {statusText}
               </span>
               <button
                 className="inline-flex items-center gap-2 rounded-full border border-emerald-400/40 bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-900 transition hover:bg-emerald-400 focus:outline-none focus:ring-2 focus:ring-emerald-300 focus:ring-offset-2 focus:ring-offset-slate-900"
                 onClick={subscribe}
               >
-                {connected ? 'Resubscribe' : 'Connect & Subscribe'}
+                {subscribeLabel}
               </button>
               <button
                 className="inline-flex items-center gap-2 rounded-full border border-sky-400/40 bg-sky-500/20 px-4 py-2 text-sm font-semibold text-sky-200 transition hover:bg-sky-500/30 focus:outline-none focus:ring-2 focus:ring-sky-400 focus:ring-offset-2 focus:ring-offset-slate-900"
@@ -165,32 +260,34 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
           </div>
 
           <div className="max-h-[60vh] space-y-3 overflow-auto pr-1">
-            {tasks.map((t) => (
-              <div
-                key={t.id}
-                className="rounded-2xl border border-white/10 bg-slate-900/75 p-4 shadow-inner shadow-black/40 transition hover:-translate-y-0.5 hover:border-emerald-400/30 hover:bg-slate-900/65"
-              >
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <p className="text-base font-semibold text-slate-50">{t.title}</p>
-                    <p className="text-xs uppercase tracking-wider text-slate-400">{t.assignee || 'Unassigned'}</p>
-                    <p className="mt-1 text-xs text-slate-500">Updated {new Date(t.updatedAt).toLocaleString()}</p>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span
-                      className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                        t.done
-                          ? 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
-                          : 'border border-amber-400/30 bg-amber-500/15 text-amber-200'
-                      }`}
-                    >
-                      {t.done ? 'Completed' : 'In progress'}
-                    </span>
+            {showSkeleton && <TaskSkeletonList />}
+            {!showSkeleton &&
+              tasks.map((t) => (
+                <div
+                  key={t.id}
+                  className="rounded-2xl border border-white/10 bg-slate-900/75 p-4 shadow-inner shadow-black/40 transition hover:-translate-y-0.5 hover:border-emerald-400/30 hover:bg-slate-900/65"
+                >
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <p className="text-base font-semibold text-slate-50">{t.title}</p>
+                      <p className="text-xs uppercase tracking-wider text-slate-400">{t.assignee || 'Unassigned'}</p>
+                      <p className="mt-1 text-xs text-slate-500">Updated {new Date(t.updatedAt).toLocaleString()}</p>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span
+                        className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                          t.done
+                            ? 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
+                            : 'border border-amber-400/30 bg-amber-500/15 text-amber-200'
+                        }`}
+                      >
+                        {t.done ? 'Completed' : 'In progress'}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
-            {tasks.length === 0 && (
+              ))}
+            {!showSkeleton && tasks.length === 0 && (
               <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/10 bg-slate-900/70 p-10 text-center text-slate-400">
                 <span className="text-3xl">🌌</span>
                 <p className="text-sm">No tasks yet. Create one to watch the realtime stream light up.</p>
@@ -277,6 +374,17 @@ export function TaskDashboard({ initialTasks, apiUrl }: { initialTasks: Task[]; 
           </div>
         </section>
       </aside>
+
+      <div className="pointer-events-none fixed bottom-6 right-6 z-[60] flex w-full max-w-xs flex-col gap-3">
+        {toasts.map((toast) => (
+          <div
+            key={toast.id}
+            className={`pointer-events-auto rounded-2xl px-4 py-3 text-sm shadow-lg shadow-black/40 backdrop-blur ${toastStyles[toast.variant]}`}
+          >
+            {toast.message}
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -340,5 +448,27 @@ function CreateTaskForm({ onCreate, suggestion }: { onCreate: (t: string, a?: st
         </div>
       </div>
     </div>
+  )
+}
+
+function TaskSkeletonList() {
+  return (
+    <>
+      {[0, 1, 2].map((key) => (
+        <div
+          key={key}
+          className="animate-pulse rounded-2xl border border-white/5 bg-slate-900/50 p-4 shadow-inner shadow-black/30"
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-2">
+              <div className="h-4 w-48 rounded bg-slate-700/60" />
+              <div className="h-3 w-32 rounded bg-slate-800/60" />
+              <div className="h-3 w-40 rounded bg-slate-800/40" />
+            </div>
+            <div className="h-6 w-24 rounded-full border border-white/10 bg-slate-800/50" />
+          </div>
+        </div>
+      ))}
+    </>
   )
 }
